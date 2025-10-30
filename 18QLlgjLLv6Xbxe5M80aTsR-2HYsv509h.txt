@@ -1,0 +1,102 @@
+noro_lite_web_full.py
+import streamlit as st
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+
+st.set_page_config(page_title="NoroLite - واجهة عربية", layout="wide")
+st.title("NoroLite — إشارات ثابتة مع رسم تفاعلي")
+st.write("أداة تحليل بيانات OHLCV وإنتاج إشارات دخول/وقف/هدف مع رسم بياني تفاعلي.")
+
+st.sidebar.header("الإعدادات")
+ema_fast = st.sidebar.number_input("EMA السريع (فترات)", value=20)
+ema_slow = st.sidebar.number_input("EMA البطيء (فترات)", value=50)
+rsi_len = st.sidebar.number_input("طول RSI", value=14)
+atr_len = st.sidebar.number_input("طول ATR", value=14)
+rr = st.sidebar.number_input("نسبة المخاطرة/العائد (RR)", value=1.5)
+atr_mult = st.sidebar.number_input("معامل ATR لوقف الخسارة", value=1.0)
+
+uploaded = st.file_uploader("ارفع ملف CSV يحتوي على الأعمدة: timestamp, open, high, low, close, volume", type=["csv"])
+
+def ema(series, span):
+    return series.ewm(span=span, adjust=False).mean()
+
+def rsi(series, length=14):
+    delta = series.diff()
+    gain = (delta.where(delta > 0, 0)).rolling(length).mean()
+    loss = (-delta.where(delta < 0, 0)).rolling(length).mean()
+    rs = gain / loss.replace(0, np.nan)
+    rsi = 100 - (100 / (1 + rs))
+    return rsi
+
+def atr(df, length=14):
+    high = df['high']
+    low = df['low']
+    close = df['close']
+    prev_close = close.shift(1)
+    tr = pd.concat([high - low, (high - prev_close).abs(), (low - prev_close).abs()], axis=1).max(axis=1)
+    return tr.rolling(length).mean()
+
+def generate_signals(df, ema_fast, ema_slow, rsi_len, atr_len, rr, atr_mult):
+    df = df.copy()
+    df['timestamp'] = pd.to_datetime(df['timestamp'])
+    df = df.sort_values('timestamp').reset_index(drop=True)
+    df['ema_fast'] = ema(df['close'], ema_fast)
+    df['ema_slow'] = ema(df['close'], ema_slow)
+    df['rsi'] = rsi(df['close'], rsi_len)
+    df['atr'] = atr(df, atr_len)
+    df['above'] = df['ema_fast'] > df['ema_slow']
+    df['above_prev'] = df['above'].shift(1)
+    longs = (df['above'] & ~df['above_prev'] & (df['rsi'] > 55))
+    shorts = (~df['above'] & df['above_prev'] & (df['rsi'] < 45))
+    signals = []
+    for idx, row in df.iterrows():
+        if longs.loc[idx]:
+            entry = row['close']
+            sl = entry - atr_mult * row['atr']
+            tp = entry + rr * (entry - sl)
+            signals.append({'timestamp': row['timestamp'],'إشارة':'شراء (LONG)','سعر الدخول':round(float(entry),6),'وقف الخسارة':round(float(sl),6),'هدف الربح':round(float(tp),6)})
+        elif shorts.loc[idx]:
+            entry = row['close']
+            sl = entry + atr_mult * row['atr']
+            tp = entry - rr * (sl - entry)
+            signals.append({'timestamp': row['timestamp'],'إشارة':'بيع (SHORT)','سعر الدخول':round(float(entry),6),'وقف الخسارة':round(float(sl),6),'هدف الربح':round(float(tp),6)})
+    out_df = pd.DataFrame(signals)
+    return df, out_df
+
+if uploaded is not None:
+    try:
+        df = pd.read_csv(uploaded)
+        df.columns = [c.strip().lower() for c in df.columns]
+        required = {'timestamp','open','high','low','close','volume'}
+        if not required.issubset(set(df.columns)):
+            st.error("الملف لا يحتوي على الأعمدة المطلوبة. تأكد من وجود: timestamp, open, high, low, close, volume")
+        else:
+            df_calc, out = generate_signals(df, ema_fast, ema_slow, rsi_len, atr_len, rr, atr_mult)
+            st.markdown("### الرسم البياني للسعر والإشارات")
+            fig, ax = plt.subplots(figsize=(10,4))
+            ax.plot(df_calc['timestamp'], df_calc['close'], label='السعر (Close)')
+            ax.plot(df_calc['timestamp'], df_calc['ema_fast'], label=f'EMA {ema_fast}')
+            ax.plot(df_calc['timestamp'], df_calc['ema_slow'], label=f'EMA {ema_slow}')
+            if not out.empty:
+                buys = out[out['إشارة']=='شراء (LONG)']
+                sells = out[out['إشارة']=='بيع (SHORT)']
+                if not buys.empty:
+                    ax.scatter(buys['timestamp'], df_calc.loc[buys.index,'close'], marker='o', label='شراء')
+                if not sells.empty:
+                    ax.scatter(sells['timestamp'], df_calc.loc[sells.index,'close'], marker='x', label='بيع')
+            ax.set_xlabel('الزمن')
+            ax.set_ylabel('السعر')
+            ax.legend()
+            st.pyplot(fig, use_container_width=True)
+            st.markdown("### جدول الإشارات")
+            if out.empty:
+                st.info("لم يتم العثور على إشارات بناءً على شروط الإعداد الحالية.")
+            else:
+                st.dataframe(out)
+                csv = out.to_csv(index=False).encode('utf-8-sig')
+                st.download_button("تحميل الإشارات (CSV)", data=csv, file_name="signals.csv", mime="text/csv")
+    except Exception as e:
+        st.error(f"حدث خطأ أثناء قراءة الملف: {e}")
+else:
+    st.info("ارفع ملف CSV لتبدأ.")
